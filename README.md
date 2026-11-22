@@ -40,6 +40,7 @@ All global flags are passed before the command group:
 4. Extracts `id` (integer `userId`) and `sessionKey` (32-character token) from the HTTP 200 JSON response and saves them to `~/.config/cronometer-cli/session.json` with `0600` permissions:
    ```json
    {
+     "lastLoginAt": "2026-10-18T20:25:00+00:00",
      "sessionKey": "<32_CHAR_TOKEN>",
      "updatedAt": "2026-10-18T20:25:00+00:00",
      "userId": 1234567
@@ -50,7 +51,7 @@ All global flags are passed before the command group:
 - Sends a session-resume `POST https://mobile.cronometer.com/api/v2/login` (`API::loginWithSessionKey` shape: no `email`/`password`, `auth` populated with saved `userId` and `token: sessionKey`) and reports whether the session is active.
 
 ### Legacy Web Login (`auth web-login`)
-- Preserved separately as `python3 crono.py auth web-login` (`GET /login/` for `anticsrf` + `POST https://cronometer.com/login`), storing web cookies in the session file.
+- Preserved separately as `python3 crono.py auth web-login [--totp TOTP]` (`GET /login/` for `anticsrf` + `POST https://cronometer.com/login`; also reads `CRONOMETER_TOTP`), storing web cookies in the session file.
 
 ---
 
@@ -61,12 +62,13 @@ All global flags are passed before the command group:
 | `auth login` | **V2 RPC** | `POST /api/v2/login` (with `email` + `password`) | `body["auth"]` (`null` userId/token) | **Live-verified** |
 | `auth status` | **V2 RPC** | `POST /api/v2/login` (no `email`/`password`) | `body["auth"]` (`{userId, token}`) | **Live-verified** |
 | `diary show` | **V2 RPC** | `POST /api/v2/get_diary` + `POST /api/v2/get_foods` | `body["auth"]` + `lastSeen: 0` | **Live-verified** |
-| `diary add` | **V2 RPC** | `POST /api/v2/add_serving` (`config: {call_version: 2}`) | `body["auth"]` + `lastSeen: 0` | **Live-verified** |
+| `diary add` | **V2 RPC** | `POST /api/v2/get_diary` (unless `--order`) → `POST /api/v2/add_serving` (`config: {call_version: 2}`) | `body["auth"]` + `lastSeen: 0` | **Live-verified** |
 | `diary delete` | **V2 + V3** | `POST /api/v2/get_diary` → `DELETE /api/v3/user/{userId}/diary-entries` → `POST /api/v2/get_diary` | V2 `body["auth"]` + V3 `X-CRONO-SESSION` | **Live-verified (204)** |
+| `diary export` | **V2 RPC** | `POST /api/v2/get_diary` + `POST /api/v2/get_foods` (per day in range) | `body["auth"]` + `lastSeen: 0` | Composed over live-verified `get_diary` (offline-verified) |
 | `food search` | **V3 REST** | `GET /api/v3/user/{userId}/food-search/string?query=<q>&selectedTab=ALL` | Header `X-CRONO-SESSION` + `X-CRONO-APP-*` | **Live-verified** |
 | `food custom` | **V2 RPC** | `POST /api/v2/get_myfoods` (`config: {call_version: 2}`) | `body["auth"]` + `lastSeen: 0` | AOT-reconstructed (response shape unverified live) |
 | `targets show` | **V3 REST** | `GET /api/v3/user/{userId}/targets` | Header `X-CRONO-SESSION` + `X-CRONO-APP-*` | **Live-verified (57-item list)** |
-| `biometric log` | **V2 RPC** | `POST /api/v2/add_biometric` | `body["auth"]` + `lastSeen: 0` | AOT-reconstructed |
+| `biometric log` | **V2 RPC** | `POST /api/v2/get_diary` → `POST /api/v2/add_biometric` | `body["auth"]` + `lastSeen: 0` | AOT-reconstructed |
 | `biometric search` | **V2 RPC** | `POST /api/v2/get_metrics` (`{"includeForest": true}`) | `body["auth"]` + `lastSeen: 0` | AOT-reconstructed |
 
 ---
@@ -123,17 +125,17 @@ python3 crono.py diary add \
   --time 08:30
 ```
 
-**Diary groups (fixed 2026-11-19):** this account's groups in display order are Previous Day (0), 12:00 AM (1), 8:00 AM (2), 12:00 PM (3), 4:00 PM (4), Next Day (5), Biometrics & Exercise (6), Supplements (7). Cronometer encodes an entry's group in its `order` field as `(group << 16) + sequence_within_group` (sequence starts at 1); `get_diary` returns no groupId, and the server stores `order` verbatim. An add with no `order` therefore lands at order 0, displayed under **Previous Day**, regardless of its time. That was the pre-fix behavior, repaired in place via `POST /api/v2/edit_serving` (see `CronoClient.edit_serving_order`). Current behavior: a plain `diary add` reads the day's diary, picks the time-of-day group for `--time` (00:00-07:59 -> 1, 08:00-11:59 -> 2, 12:00-15:59 -> 3, 16:00-23:59 -> 4), and uses the next free sequence in that group. `--group-id N` overrides the group (same sequence logic); meds and supplements must pass `--group-id 7`. `--order` passes a raw packed value through untouched. `biometric log` always uses group 6. Groups 0 and 5 are explicit adjacent-day allocation only, never a default.
+**Diary groups (fixed 2026-11-19):** this account's groups in display order are Previous Day (0), 12:00 AM (1), 8:00 AM (2), 12:00 PM (3), 4:00 PM (4), Next Day (5), Biometrics & Exercise (6), Supplements (7). Cronometer encodes an entry's group in its `order` field as `(group << 16) + sequence_within_group` (sequence starts at 1); `get_diary` returns no groupId, and the server stores `order` verbatim. An add with no `order` therefore lands at order 0, displayed under **Previous Day**, regardless of its time. That was the pre-fix behavior, repaired in place via `POST /api/v2/edit_serving` (see `CronoClient.edit_serving_order`). Current behavior: a plain `diary add` reads the day's diary, picks the time-of-day group for `--time` (00:00-07:59 -> 1, 08:00-11:59 -> 2, 12:00-15:59 -> 3, 16:00-23:59 -> 4), and uses the next free sequence in that group. `--group-id N` (alias `--group N`) overrides the group (same sequence logic); meds and supplements must pass `--group-id 7`. `--order` passes a raw packed value through untouched. `biometric log` always uses group 6. Groups 0 and 5 are explicit adjacent-day allocation only, never a default.
 
 ### 5. `diary delete`
-Delete a diary entry by `--serving-id` and `--date` (`DELETE /api/v3/user/{userId}/diary-entries`). Fetches that day's diary first to locate the exact entry object, sends the V3 `DELETE` (204 No Content), and re-fetches the diary to verify removal:
+Delete a diary entry by `--serving-id` (alias `--entry-id`) and `--date` (`DELETE /api/v3/user/{userId}/diary-entries`). Fetches that day's diary first to locate the exact entry object, sends the V3 `DELETE` (204 No Content), and re-fetches the diary to verify removal:
 ```bash
 python3 crono.py diary delete --serving-id 5312075123 --date 2026-10-18 --dry-run
 python3 crono.py diary delete --serving-id 5312075123 --date 2026-10-18
 ```
 
 ### 5b. `diary export` (added 2026-10-26, CLI full-enhancement pass)
-Export diary entries across a date range, composed purely over the verified `get_diary` plumbing (no new endpoints/auth):
+Export diary entries across a date range, composed purely over the verified `get_diary` plumbing (no new endpoints/auth). All flags are optional: `--from` defaults to today, `--to` defaults to `--from`, and `--format` defaults to `json` (`json` or `csv`):
 ```bash
 python3 crono.py diary export --from 2026-10-20 --to 2026-10-26 --format json
 python3 crono.py diary export --from 2026-10-25 --format csv
@@ -163,7 +165,7 @@ python3 crono.py --json targets show
 ```
 
 ### 9. `biometric log`
-Log a biometric measurement (`POST /api/v2/add_biometric`). `--date` and `--time` are required explicit flags:
+Log a biometric measurement (`POST /api/v2/add_biometric`, preceded by `POST /api/v2/get_diary` to assign the next sequence in group 6). `--date` and `--time` are required explicit flags; optional `--unit-id` overrides the default unit ID (`1`):
 ```bash
 python3 crono.py biometric log \
   --metric-id 1 \
@@ -205,8 +207,8 @@ The mobile sessionKey has a fixed ~7–8 day lifetime from mint; use does not ex
 - **Rotation persistence:** if a session-resume response carries a rotated `sessionKey`, `auth status` saves it (previously discarded).
 - **Heal in place:** a failed `auth status` triggers one automatic re-login from stored credentials, then re-checks (`healed: true`).
 - **Auto-relogin + retry:** any non-`auth` command failing with an auth error is retried once after an automatic re-login (auth failures happen before endpoint dispatch, so no double-posting). Kill switch: `CRONO_NO_AUTOLOGIN=1`.
-- **Keep-alive:** `keepalive.py` runs daily (cron `cronometer-cli-keepalive`, ~05:30 America/New_York): resume check, proactive re-mint when the token is older than 5 days, heal-by-relogin if already dead. State: `~/.config/cronometer-cli/keepalive-state.json` (0600, timestamps/booleans only). Exit codes: 0 healthy, 2 still dead after re-login, 3 no stored credentials yet.
-- **Credentials:** `CRONOMETER_USER`/`CRONOMETER_PASS` env first, else the 0600 file `~/.config/cronometer-cli/credentials` (`email=` / `password=` lines; template: `credentials.example`). The loader refuses files with group/other permission bits. The password goes only to the login call — never printed, logged, or stored elsewhere.
+- **Keep-alive:** `keepalive.py` runs daily (cron `cronometer-cli-keepalive`, ~05:30 America/New_York): resume check, proactive re-mint when the token is older than 5 days (`--max-age-days`, default `5`), heal-by-relogin if already dead. Flags: `--session-file`, `--state-file`, `--max-age-days`. State: `~/.config/cronometer-cli/keepalive-state.json` (or `CRONO_KEEPALIVE_STATE` env var; 0600, timestamps/booleans only). Exit codes: 0 healthy, 2 still dead after re-login, 3 no stored credentials yet.
+- **Credentials:** `CRONOMETER_USER`/`CRONOMETER_PASS` env first, else the 0600 file `~/.config/cronometer-cli/credentials` (or `CRONOMETER_CREDENTIALS_FILE` env var; `email=` / `password=` lines; template: `credentials.example`). The loader refuses files with group/other permission bits. The password goes only to the login call — never printed, logged, or stored elsewhere.
 
 ---
 
