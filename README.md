@@ -11,7 +11,7 @@ Single-file Python 3 CLI talking to Cronometer's verified mobile V2 RPC API (`ht
 - `requests` (`pip install -r requirements.txt`)
 
 ```bash
-cd ~/workspace/cronometer-cli
+cd <workspace>/cronometer-cli
 pip install -r requirements.txt
 python3 crono.py --help
 ```
